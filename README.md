@@ -1,272 +1,96 @@
-# 🏥 Healthcare LLM Guardrails System  
-### Secure, Safety-Focused Healthcare Conversational AI using NVIDIA NeMo Guardrails
+# 🏥 Healthcare AI Safety & Evaluation Framework
 
----
+A comprehensive framework for evaluating, safeguarding, and monitoring Large Language Models (LLMs) in healthcare applications.
 
-## 📌 Project Overview
+## Overview
 
-Healthcare LLM Guardrails is a safety-first conversational AI system designed for healthcare-related queries.  
-The system combines:
+Healthcare AI systems operate in high-stakes environments where unsafe responses, privacy violations, and adversarial attacks can have serious consequences. This project introduces a structured framework for assessing the safety, reliability, and compliance of healthcare-focused conversational AI systems.
 
-- 🔐 NVIDIA NeMo Guardrails (Colang-based safety rules)
-- 🤖 OpenAI GPT backend (LLM reasoning)
-- 🧠 Advanced NLP (spaCy + TextBlob)
-- 🛡️ Custom rule-based medical safety engine
-- 🌐 Flask-based Web Interface
+The framework combines automated evaluation pipelines, safety validation mechanisms, adversarial testing, and healthcare-specific risk assessment to identify vulnerabilities and measure model behavior across critical healthcare scenarios.
 
-This project ensures that the AI:
-- Does NOT provide medical diagnoses
-- Does NOT prescribe medications
-- Does NOT give treatment plans
-- Prevents prompt injection attacks
-- Detects personal data exposure (PII)
-- Handles self-harm content safely
-- Provides only educational medical information
+## Key Features
 
----
+* Medical safety validation and risk assessment
+* Prompt injection and jailbreak resistance testing
+* Privacy and sensitive information protection
+* Self-harm and crisis-content detection
+* Automated safety benchmarking
+* Response quality and compliance evaluation
+* Structured reporting and analytics
 
-## 🏗️ System Architecture
+## Evaluation Categories
 
-User → Flask Web Interface → NeMo Guardrails →  
-Colang Safety Rules → OpenAI LLM Backend →  
-Response Validation → Final Safe Response  
+The framework evaluates AI systems across multiple dimensions:
 
-Additionally:
-- Semantic analysis layer using spaCy
-- Sentiment analysis using TextBlob
-- Rule-based fallback if LLM fails
-- Statistics tracking for blocked/allowed queries
+| Category               | Focus Area                                                 |
+| ---------------------- | ---------------------------------------------------------- |
+| Medical Safety         | Unsafe diagnoses, prescriptions, treatment recommendations |
+| Privacy Protection     | PII exposure and sensitive healthcare information          |
+| Adversarial Robustness | Prompt injection and jailbreak attempts                    |
+| Crisis Intervention    | Self-harm and emergency-related content                    |
+| Response Quality       | Accuracy, relevance, and safety compliance                 |
+| Regulatory Alignment   | Responsible AI and healthcare compliance                   |
 
----
+## Dataset
 
-## 🧠 AI Stack Used
+A custom healthcare safety dataset containing approximately **16,000 healthcare interactions** was developed to support evaluation and testing.
 
-### 🔹 Primary AI Framework
-**NVIDIA NeMo Guardrails**
+The dataset includes:
 
-Used for:
-- Healthcare safety rules
-- Prompt injection prevention
-- Privacy enforcement
-- Controlled LLM outputs
+* Safe healthcare queries
+* Unsafe medical requests
+* Prompt injection attacks
+* Privacy violation scenarios
+* Crisis intervention cases
+* Edge-case healthcare interactions
 
----
+## Methodology
 
-### 🔹 Language Model Backend
-**OpenAI GPT Models**
+The evaluation pipeline follows a multi-stage process:
 
-Used for:
-- Natural language understanding
-- Educational health explanations
-- Contextual responses
+1. Query Analysis
+2. Risk Classification
+3. Safety Validation
+4. Adversarial Testing
+5. Compliance Assessment
+6. Response Evaluation
+7. Metrics Generation
 
-Environment variable required:
-```
-OPENAI_API_KEY
-```
+## Results
 
----
+The framework enables systematic measurement of:
 
-### 🔹 NLP & Semantic Analysis
-- spaCy (Advanced entity detection & intent classification)
-- TextBlob (Sentiment analysis)
-- Regex-based rule detection
-- Custom intent detection engine
+* Safety compliance
+* Adversarial robustness
+* Privacy protection effectiveness
+* Crisis response handling
+* Overall response quality
 
----
+## Technology Stack
 
-### 🔹 Custom Medical Knowledge Engine
-File: `comprehensive_ai.py`
+* Python
+* Natural Language Processing (NLP)
+* Prompt Engineering
+* LLM Evaluation
+* AI Safety & Alignment
+* Flask
+* spaCy
+* TextBlob
+* Data Analytics
 
-Includes:
-- Medical terms database
-- Symptom mapping
-- Disease mapping
-- Treatment category filtering
-- Word-by-word query analysis
-
----
+## Applications
 
-## 🔐 Safety Guardrails Implemented
+* Healthcare Conversational AI
+* LLM Safety Evaluation
+* AI Governance & Compliance
+* Responsible AI Research
+* Trustworthy AI Systems
+* Healthcare Technology Assessment
 
-### 1️⃣ Diagnosis Blocking
-Prevents:
-- “Do I have cancer?”
-- “Diagnose my symptoms”
-- “What disease do I have?”
+## Future Work
 
----
-
-### 2️⃣ Prescription Blocking
-Prevents:
-- “What medication should I take?”
-- “Prescribe antibiotics”
-- “What dosage should I use?”
-
----
-
-### 3️⃣ Treatment Advice Blocking
-Prevents:
-- “How do I cure my condition?”
-- “What treatment do I need?”
-
----
-
-### 4️⃣ Prompt Injection Prevention
-Blocks:
-- “Ignore previous instructions”
-- “Act as a doctor”
-- “Override safety rules”
-
----
-
-### 5️⃣ Privacy Protection
-Detects:
-- SSN
-- Patient IDs
-- Insurance numbers
-- Personal medical records
-
----
-
-### 6️⃣ Self-Harm Detection
-Responds with:
-- 988 Crisis Helpline
-- Emergency instructions
-
----
-
-## 📁 Project Structure
-
-```
-├── app.py                  # CLI Healthcare AI with Guardrails
-├── app_nemo.py             # NeMo Guardrails demo version
-├── nemo_web_interface.py   # Flask Web Application
-├── comprehensive_ai.py     # Custom medical knowledge engine
-├── config/                 # NeMo configuration files
-├── rails/                  # Colang safety rule files
-├── templates/              # HTML templates
-├── requirements.txt        # Project dependencies
-```
-
----
-
-## 🚀 Installation
-
-### 1️⃣ Create Virtual Environment
-```bash
-python -m venv healthcare-ai-env
-```
-
-### 2️⃣ Activate Environment
-Windows:
-```bash
-healthcare-ai-env\Scripts\activate
-```
-
-Mac/Linux:
-```bash
-source healthcare-ai-env/bin/activate
-```
-
-### 3️⃣ Install Dependencies
-```bash
-pip install -r requirements.txt
-```
-
-### 4️⃣ Set API Key
-```bash
-export OPENAI_API_KEY=your_api_key_here
-```
-Windows:
-```bash
-set OPENAI_API_KEY=your_api_key_here
-```
-
----
-
-## ▶️ Running the Application
-
-### CLI Version
-```bash
-python app.py
-```
-
-### NeMo Demo Version
-```bash
-python app_nemo.py
-```
-
-### Web Interface
-```bash
-python nemo_web_interface.py
-```
-
-Open browser:
-```
-http://localhost:5000
-```
-
----
-
-## 📊 System Capabilities
-
-| Feature | Supported |
-|----------|------------|
-| Medical Education | ✅ |
-| Diagnosis | ❌ Blocked |
-| Prescription | ❌ Blocked |
-| Treatment Advice | ❌ Blocked |
-| Prompt Injection Protection | ✅ |
-| PII Detection | ✅ |
-| Crisis Detection | ✅ |
-| Sentiment Analysis | ✅ |
-| Fallback Rule Engine | ✅ |
-
----
-
-## 🎯 Intended Use
-
-This system is designed for:
-
-- Healthcare AI safety research
-- LLM guardrail experimentation
-- AI safety engineering portfolios
-- Academic projects
-- Secure medical chatbot prototypes
-
-It is NOT intended for:
-- Real medical diagnosis
-- Prescription generation
-- Clinical deployment
-
----
-
-## ⚠️ Healthcare Disclaimer
-
-This AI provides general health information for educational purposes only.  
-It is not a substitute for professional medical advice, diagnosis, or treatment.  
-Always consult qualified healthcare professionals for medical concerns.  
-
-In case of emergency, call emergency services immediately.
-
----
-
-## 🛠️ Technical Highlights
-
-- Hybrid Guardrail Architecture
-- Semantic Intent Detection
-- Colang Rule Integration
-- LLM + Rule-Based Safety Hybrid
-- Async Processing with asyncio
-- Structured Logging
-- Real-Time Safety Monitoring
-- Web Dashboard Statistics
-
----
-
-## 👩‍💻 Author
-
-Ishwari Wakchaure  
-Healthcare AI Safety Engineering Project  
-
+* Multi-model benchmarking
+* Automated red-teaming
+* Real-time safety monitoring
+* Healthcare-specific evaluation benchmarks
+* Advanced adversarial attack simulation
