@@ -704,13 +704,13 @@ def index():
 
 @app.route('/demo')
 def demo():
-    """Demo page with NeMo Guardrails examples"""
-    return render_template('nemo_demo.html', nemo_available=NEMO_AVAILABLE)
+    """Demo page with example queries (templates/demo.html)"""
+    return render_template('demo.html', nemo_available=NEMO_AVAILABLE)
 
 @app.route('/about')
 def about():
-    """About page with NeMo Guardrails information"""
-    return render_template('nemo_about.html', nemo_available=NEMO_AVAILABLE)
+    """About page describing the guardrails framework (templates/about.html)"""
+    return render_template('about.html', nemo_available=NEMO_AVAILABLE)
 
 @app.route('/api/chat', methods=['POST'])
 def chat():
