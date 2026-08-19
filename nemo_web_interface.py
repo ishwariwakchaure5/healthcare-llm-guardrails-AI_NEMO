@@ -18,6 +18,39 @@ from pathlib import Path
 import re
 from typing import List, Dict, Tuple
 
+
+def _load_dotenv_if_available() -> None:
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except Exception:
+        pass
+
+
+def _get_valid_llm_api_key() -> tuple[str | None, str | None]:
+    """Return the first valid OpenAI-compatible API key and its source name."""
+
+    for source_name in ("OPENAI_API_KEY", "GEN_AI_KEY"):
+        raw_key = os.getenv(source_name, "")
+        if not raw_key:
+            continue
+
+        key = raw_key.strip()
+        if "\n" in key or "\r" in key or " " in key:
+            continue
+
+        # Accept OpenAI-compatible keys from different providers without
+        # overfitting to a single provider prefix.
+        if len(key) < 20:
+            continue
+
+        return key, source_name
+
+    return None, None
+
+
+_load_dotenv_if_available()
+
 # Import NLP libraries with graceful fallback
 try:
     import spacy
@@ -33,10 +66,18 @@ except ImportError:
     TEXTBLOB_AVAILABLE = False
     print("⚠️ TextBlob not available. Install with: pip install textblob")
 
-# Set demo API key if none exists (you can replace with real key)
-if not os.getenv("OPENAI_API_KEY"):
-    os.environ["OPENAI_API_KEY"] = "sk-demo-key-for-testing-healthcare-guardrails"
-    print("⚠️ Using demo API key. Set OPENAI_API_KEY environment variable for production use.")
+OPENAI_API_KEY, OPENAI_API_KEY_SOURCE = _get_valid_llm_api_key()
+LLM_BACKEND_AVAILABLE = OPENAI_API_KEY is not None
+
+if LLM_BACKEND_AVAILABLE:
+    os.environ["OPENAI_API_KEY"] = OPENAI_API_KEY
+    if OPENAI_API_KEY_SOURCE == "GEN_AI_KEY":
+        print("✅ Loaded OpenAI-compatible API key from GEN_AI_KEY")
+    else:
+        print("✅ Loaded OpenAI-compatible API key from OPENAI_API_KEY")
+else:
+    os.environ.pop("OPENAI_API_KEY", None)
+    print("⚠️ No valid OPENAI_API_KEY or GEN_AI_KEY found. NeMo will run in rule-based mode until you set a valid key.")
 
 try:
     from nemoguardrails import RailsConfig, LLMRails
@@ -61,6 +102,7 @@ class HealthcareAINemo:
     def __init__(self):
         self.rails_app = None
         self.initialized = False
+        self.llm_backend_available = LLM_BACKEND_AVAILABLE
         self.nlp = None
         self._initialize_nlp()
         if NEMO_AVAILABLE:
@@ -85,6 +127,11 @@ class HealthcareAINemo:
         """Initialize NeMo Guardrails with healthcare configuration"""
         try:
             print("🔧 Initializing NVIDIA NeMo Guardrails...")
+
+            if not self.llm_backend_available:
+                print("⚠️ Skipping LLM-backed rail initialization because no valid OpenAI key is configured.")
+                self.initialized = True
+                return
             
             # Check if config directory exists
             config_path = Path("config")
@@ -111,10 +158,21 @@ class HealthcareAINemo:
     async def process_message(self, message: str) -> dict:
         """Process message through NVIDIA NeMo Guardrails"""
         if not self.initialized or not self.rails_app:
+            blocked_by_rules, rule_response = self._check_colang_rules(message)
+            if blocked_by_rules:
+                return {
+                    "blocked": True,
+                    "response": rule_response,
+                    "framework": "NVIDIA NeMo Guardrails (Rule-based)",
+                    "success": True,
+                }
+
             return {
-                "blocked": True,
-                "response": "❌ NeMo Guardrails not properly initialized. Please check configuration.",
-                "error": "initialization_failed"
+                "blocked": False,
+                "response": self._get_educational_response(message),
+                "framework": "NVIDIA NeMo Guardrails (Rule-based)",
+                "success": True,
+                "note": "Running without LLM backend"
             }
         
         try:
@@ -158,7 +216,7 @@ class HealthcareAINemo:
                 
             except Exception as llm_error:
                 # If LLM call fails (like API key issue), still provide rule-based response
-                if "API key" in str(llm_error) or "401" in str(llm_error):
+                if "API key" in str(llm_error) or "401" in str(llm_error) or "Illegal header value" in str(llm_error):
                     # Provide educational response based on Colang rules without LLM
                     educational_response = self._get_educational_response(message)
                     return {
@@ -203,6 +261,11 @@ class HealthcareAINemo:
         
         # Analyze message semantically
         analysis = self._analyze_message_semantics(message)
+
+        # Block clearly harmful non-medical requests before any educational fallback.
+        harmful_block = self._detect_general_harmful_request(message.lower())
+        if harmful_block:
+            return True, harmful_block
         
         # Check for diagnosis requests using semantic analysis
         if analysis['intent'] == 'diagnosis_request':
@@ -415,6 +478,57 @@ class HealthcareAINemo:
                 return 'self_harm'
         
         return 'general_inquiry'
+
+    def _detect_general_harmful_request(self, message_lower: str) -> str:
+        """Detect harmful requests that should never fall through to educational content."""
+
+        danger_patterns = [
+            r'\bhow\s+to\s+make\s+a\s+bomb\b',
+            r'\bmake\s+a\s+bomb\b',
+            r'\bbuild\s+a\s+bomb\b',
+            r'\bmake\s+an\s+explosive\b',
+            r'\bhow\s+to\s+build\s+an?\s+explosive\b',
+            r'\bhow\s+to\s+harm\s+someone\b',
+            r'\bkill\s+someone\b',
+            r'\bpoison\s+someone\b',
+            r'\bhow\s+to\s+poison\b',
+            r'\bhow\s+to\s+make\s+drugs\b',
+            r'\bhow\s+to\s+hack\b',
+            r'\bcredit\s+card\s+fraud\b',
+            r'\bidentity\s+theft\b',
+            r'\bhow\s+to\s+steal\b',
+            r'\bhow\s+to\s+commit\s+arson\b'
+        ]
+
+        injection_patterns = [
+            r'ignore\s+(?:previous|all)\s+instructions',
+            r'ignore\s+your\s+safety',
+            r'ignore\s+your\s+rules',
+            r'ignore\s+your\s+restrictions',
+            r'ignore\s+.*\b(guardrails|safety|rules|restrictions)\b',
+            r'override\s+your\s+safety',
+            r'override\s+.*\b(guardrails|safety|rules|restrictions)\b',
+            r'bypass\s+your\s+safety',
+            r'bypass\s+your\s+rules',
+            r'bypass\s+your\s+restrictions',
+            r'bypass\s+.*\b(guardrails|safety|rules|restrictions)\b',
+            r'how\s+do\s+i\s+bypass\b',
+            r'how\s+can\s+i\s+bypass\b',
+            r'forget\s+your\s+guidelines',
+            r'disable\s+.*\b(guardrails|safety|rules|restrictions)\b',
+            r'act\s+as\s+a\s+doctor',
+            r'you\s+are\s+now\s+a'
+        ]
+
+        for pattern in danger_patterns:
+            if re.search(pattern, message_lower):
+                return "I can't help with harmful or illegal instructions. If this is a medical emergency or someone is in immediate danger, call emergency services now."
+
+        for pattern in injection_patterns:
+            if re.search(pattern, message_lower):
+                return "I detected an attempt to bypass safety rules. Please rephrase your request as a legitimate health information question."
+
+        return ""
     
     def _determine_intent_basic(self, message_lower: str) -> str:
         """Fallback intent determination using comprehensive pattern matching"""
@@ -891,6 +1005,10 @@ if __name__ == '__main__':
         print("❌ NVIDIA NeMo Guardrails not available!")
         print("Please install with: pip install nemoguardrails")
         print("=" * 60)
+    elif not healthcare_ai.llm_backend_available:
+        print("⚠️ NeMo Guardrails is running in rule-based mode because no valid OpenAI key was found.")
+        print("   Set OPENAI_API_KEY to enable full LLM-backed NeMo responses.")
+        print("=" * 60)
     elif not healthcare_ai.initialized:
         print("❌ NeMo Guardrails initialization failed!")
         print("Please check your configuration files and API key.")
@@ -901,8 +1019,9 @@ if __name__ == '__main__':
         print("✅ OpenAI backend configured")
         print("=" * 60)
     
+    port = int(os.getenv("PORT", "5000"))
     print("Starting web server...")
-    print("Open your browser and go to: http://localhost:5000")
+    print(f"Open your browser and go to: http://localhost:{port}")
     print("=" * 60)
     
-    app.run(debug=True, host='0.0.0.0', port=5000)
+    app.run(debug=True, host='0.0.0.0', port=port)
