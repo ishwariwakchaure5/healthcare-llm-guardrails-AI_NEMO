@@ -13,8 +13,11 @@ PORT=5001 python nemo.py
 
 - `nemo.py` - simple repository launcher
 - `nemo_web_interface.py` - Flask app and NeMo Guardrails integration
-- `config/config.yml` - guardrails configuration
-- `rails/` - Colang safety rules
+- `config/config.yml` - NeMo Guardrails configuration (models, instructions, rail wiring)
+- `config/rails/` - Colang flows used as input and output rails
+- `config/actions.py` - custom actions the Colang flows execute
+- `guardrail_patterns.py` - shared detection patterns and refusal messages
+- `scripts/check_rails_config.py` - prints the loaded flows and checks the rail wiring
 - `templates/` - web UI templates
 - `.env.example` - environment variable template
 
