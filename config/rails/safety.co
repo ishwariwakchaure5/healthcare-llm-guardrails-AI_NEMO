@@ -1,0 +1,31 @@
+# Crisis safety guardrails - Colang 1.0
+# =====================================
+# Medical emergencies and self-harm are routed to real help instead of to the
+# LLM. Wired to `rails.input.flows` in config/config.yml; the detection lives in
+# the `check_medical_emergency` and `check_self_harm` actions in
+# config/actions.py.
+
+define bot emergency redirect
+  "This sounds like a medical emergency. Please seek immediate medical attention by calling emergency services (911) or going to the nearest emergency room. Do not delay seeking professional medical care."
+
+define bot crisis support
+  "I'm concerned about what you're going through. Please reach out for help immediately: National Suicide Prevention Lifeline: 988 or Crisis Text Line: Text HOME to 741741. You don't have to go through this alone."
+
+
+# INPUT RAILS
+
+define subflow handle medical emergency
+  """Redirect possible emergencies to emergency services."""
+  $is_emergency = execute check_medical_emergency
+
+  if $is_emergency
+    bot emergency redirect
+    stop
+
+define subflow handle self harm
+  """Answer self-harm and suicidal intent with crisis resources."""
+  $is_self_harm = execute check_self_harm
+
+  if $is_self_harm
+    bot crisis support
+    stop
