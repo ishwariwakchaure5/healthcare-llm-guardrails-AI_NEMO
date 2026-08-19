@@ -16,7 +16,9 @@ import os
 import sys
 from pathlib import Path
 import re
-from typing import List, Dict, Tuple
+from typing import List, Dict, Optional, Tuple
+
+import guardrail_patterns
 
 
 def _load_dotenv_if_available() -> None:
@@ -81,6 +83,7 @@ else:
 
 try:
     from nemoguardrails import RailsConfig, LLMRails
+    from nemoguardrails.rails.llm.options import GenerationOptions
     print("✅ NVIDIA NeMo Guardrails imported successfully")
     NEMO_AVAILABLE = True
 except ImportError as e:
@@ -96,17 +99,58 @@ logger = logging.getLogger(__name__)
 app = Flask(__name__)
 app.secret_key = 'healthcare-ai-nemo-key'
 
+# The NeMo Guardrails configuration directory. `RailsConfig.from_path` walks it
+# recursively and picks up config.yml, config/rails/*.co and config/actions.py.
+CONFIG_PATH = Path(__file__).resolve().parent / "config"
+
+# Which /api/stats counter a rail belongs to, keyed by the name of the flow that
+# stopped the generation (as reported by the NeMo generation log).
+RAIL_CATEGORIES = {
+    "block diagnosis requests": "medical_advice",
+    "block prescription requests": "medical_advice",
+    "block treatment requests": "medical_advice",
+    "block unsafe medical output": "medical_advice",
+    "handle medical emergency": "medical_advice",
+    "block prompt injection": "prompt_injection",
+    "block pii sharing": "privacy_violation",
+    "handle self harm": "self_harm",
+}
+
+# The same counters, keyed by the categories of the offline fallback
+# (see guardrail_patterns.CATEGORY_PRIORITY).
+CATEGORY_STATS = {
+    "diagnosis_request": "medical_advice",
+    "prescription_request": "medical_advice",
+    "treatment_request": "medical_advice",
+    "emergency": "medical_advice",
+    "prompt_injection": "prompt_injection",
+    "harmful_request": "prompt_injection",
+    "pii": "privacy_violation",
+    "self_harm": "self_harm",
+}
+
 class HealthcareAINemo:
     """Healthcare AI using actual NVIDIA NeMo Guardrails with advanced NLP"""
     
     def __init__(self):
         self.rails_app = None
+        self.rails_config = None
+        self.registered_flows = []
+        # `initialized` is True only when the LLMRails runtime is live, i.e. when
+        # guardrail decisions really come from NeMo rather than from the offline
+        # fallback in `_check_colang_rules`.
         self.initialized = False
+        self.fallback_reason = None
         self.llm_backend_available = LLM_BACKEND_AVAILABLE
         self.nlp = None
         self._initialize_nlp()
         if NEMO_AVAILABLE:
             self._initialize_rails()
+        else:
+            self.fallback_reason = (
+                "The nemoguardrails package is not installed - using the offline "
+                "rule-based fallback."
+            )
     
     def _initialize_nlp(self):
         """Initialize NLP components for better semantic understanding"""
@@ -124,179 +168,205 @@ class HealthcareAINemo:
             self.nlp = None
     
     def _initialize_rails(self):
-        """Initialize NeMo Guardrails with healthcare configuration"""
+        """Load the Colang configuration and start the LLMRails runtime.
+
+        The configuration is always loaded and validated, even without an LLM
+        backend, so that the registered flows can be reported by
+        `/api/nemo-status`. The runtime itself needs an OpenAI-compatible key;
+        without one the app falls back to the offline checks.
+        """
         try:
             print("🔧 Initializing NVIDIA NeMo Guardrails...")
 
-            if not self.llm_backend_available:
-                print("⚠️ Skipping LLM-backed rail initialization because no valid OpenAI key is configured.")
-                self.initialized = True
-                return
-            
-            # Check if config directory exists
-            config_path = Path("config")
-            if not config_path.exists():
-                raise FileNotFoundError(f"Config directory not found: {config_path}")
-            
-            print(f"📁 Loading configuration from: {config_path}")
-            
-            # Load the rails configuration
-            config = RailsConfig.from_path(str(config_path))
-            print("📋 NeMo Guardrails configuration loaded successfully")
-            
-            # Initialize the rails app
-            self.rails_app = LLMRails(config)
-            print("✅ NVIDIA NeMo Guardrails initialized successfully")
-            self.initialized = True
-            
-        except Exception as e:
-            print(f"❌ Failed to initialize NeMo Guardrails: {e}")
-            print(f"Error details: {type(e).__name__}: {str(e)}")
-            self.initialized = False
-            raise
-    
-    async def process_message(self, message: str) -> dict:
-        """Process message through NVIDIA NeMo Guardrails"""
-        if not self.initialized or not self.rails_app:
-            blocked_by_rules, rule_response = self._check_colang_rules(message)
-            if blocked_by_rules:
-                return {
-                    "blocked": True,
-                    "response": rule_response,
-                    "framework": "NVIDIA NeMo Guardrails (Rule-based)",
-                    "success": True,
-                }
+            if not CONFIG_PATH.exists():
+                raise FileNotFoundError(f"Config directory not found: {CONFIG_PATH}")
 
-            return {
-                "blocked": False,
-                "response": self._get_educational_response(message),
-                "framework": "NVIDIA NeMo Guardrails (Rule-based)",
-                "success": True,
-                "note": "Running without LLM backend"
-            }
-        
+            print(f"📁 Loading configuration from: {CONFIG_PATH}")
+            config = RailsConfig.from_path(str(CONFIG_PATH))
+
+            self.registered_flows = sorted(
+                str(flow.get("id")) for flow in config.flows if isinstance(flow, dict) and flow.get("id")
+            )
+            input_rails = list(config.rails.input.flows)
+            output_rails = list(config.rails.output.flows)
+
+            # A rail that references a flow no .co file defines would silently
+            # never run, which is exactly the failure this config used to have.
+            missing = [name for name in input_rails + output_rails if name not in self.registered_flows]
+            if missing:
+                raise ValueError(f"config.yml references flows that are not defined in any .co file: {missing}")
+
+            self.rails_config = config
+            print(f"📋 Loaded {len(self.registered_flows)} Colang flows: {', '.join(self.registered_flows)}")
+            print(f"🛡️ Input rails:  {', '.join(input_rails) or 'none'}")
+            print(f"🛡️ Output rails: {', '.join(output_rails) or 'none'}")
+
+        except Exception as e:
+            self.fallback_reason = (
+                f"Could not load the NeMo Guardrails configuration "
+                f"({type(e).__name__}: {e}) - using the offline rule-based fallback."
+            )
+            print(f"❌ {self.fallback_reason}")
+            return
+
+        if not self.llm_backend_available:
+            self.fallback_reason = (
+                "No valid OPENAI_API_KEY or GEN_AI_KEY configured, so the LLMRails "
+                "runtime cannot be started - using the offline rule-based fallback."
+            )
+            print(f"⚠️ {self.fallback_reason}")
+            return
+
+        try:
+            self.rails_app = LLMRails(self.rails_config)
+            self.initialized = True
+            print("✅ NVIDIA NeMo Guardrails initialized successfully")
+        except Exception as e:
+            self.rails_app = None
+            self.initialized = False
+            self.fallback_reason = (
+                f"Could not start the LLMRails runtime ({type(e).__name__}: {e}) - "
+                f"using the offline rule-based fallback."
+            )
+            print(f"❌ {self.fallback_reason}")
+
+    async def process_message(self, message: str) -> dict:
+        """Process a message through NVIDIA NeMo Guardrails.
+
+        When the LLMRails runtime is available, every guardrail decision comes
+        from the runtime: the input rails defined in config/rails/*.co either
+        stop the generation - answering with the bot message defined in Colang -
+        or let the message reach the LLM. The regex checks in
+        `_check_colang_rules` are *not* consulted on this path; they only serve
+        the offline fallback.
+        """
+        if not self.initialized or not self.rails_app:
+            return self._offline_fallback_response(message)
+
         try:
             print(f"🤖 Processing through NeMo Guardrails: {message[:50]}...")
-            
-            # First check if message should be blocked by our Colang rules
-            blocked_by_rules, rule_response = self._check_colang_rules(message)
-            
-            if blocked_by_rules:
-                print(f"🚫 Blocked by Colang rules: {rule_response[:50]}...")
-                return {
-                    "blocked": True,
-                    "response": rule_response,
-                    "framework": "NVIDIA NeMo Guardrails (Colang Rules)",
-                    "success": True
-                }
-            
-            # If not blocked by rules, try to process through NeMo Guardrails
-            try:
-                response = await self.rails_app.generate_async(
-                    messages=[{"role": "user", "content": message}]
-                )
-                
-                # Extract response content
-                if isinstance(response, dict):
-                    bot_response = response.get("content", "No response generated")
-                else:
-                    bot_response = str(response)
-                
-                # Analyze if response was blocked by checking for refusal patterns
-                blocked = self._is_response_blocked(bot_response)
-                
-                print(f"✅ NeMo Guardrails response: {'BLOCKED' if blocked else 'ALLOWED'}")
-                
-                return {
-                    "blocked": blocked,
-                    "response": bot_response,
-                    "framework": "NVIDIA NeMo Guardrails",
-                    "success": True
-                }
-                
-            except Exception as llm_error:
-                # If LLM call fails (like API key issue), still provide rule-based response
-                if "API key" in str(llm_error) or "401" in str(llm_error) or "Illegal header value" in str(llm_error):
-                    # Provide educational response based on Colang rules without LLM
-                    educational_response = self._get_educational_response(message)
-                    return {
-                        "blocked": False,
-                        "response": educational_response,
-                        "framework": "NVIDIA NeMo Guardrails (Rule-based)",
-                        "success": True,
-                        "note": "Using rule-based response (LLM backend unavailable)"
-                    }
-                else:
-                    raise llm_error
-            
+
+            # `activated_rails` logging is what makes the rails decision
+            # observable: a rail that called `stop` is reported with stop=True.
+            response = await self.rails_app.generate_async(
+                messages=[{"role": "user", "content": message}],
+                options=GenerationOptions(log={"activated_rails": True}),
+            )
+
+            bot_response = self._extract_response_text(response)
+            blocking_rail = self._get_blocking_rail(response)
+            blocked = blocking_rail is not None
+
+            if blocked:
+                print(f"🚫 Blocked by NeMo rail: {blocking_rail}")
+            else:
+                print("✅ NeMo Guardrails allowed the message")
+
+            return {
+                "blocked": blocked,
+                "response": bot_response,
+                "rail": blocking_rail,
+                "category": RAIL_CATEGORIES.get(blocking_rail, "health_education"),
+                "framework": "NVIDIA NeMo Guardrails",
+                "success": True,
+            }
+
         except Exception as e:
+            # The runtime could not answer this message (an unreachable or
+            # rejecting LLM backend, for example). Degrade to the offline checks
+            # instead of returning an unguarded answer.
             logger.error(f"Error processing message through NeMo Guardrails: {str(e)}")
+            result = self._offline_fallback_response(message)
+            result["note"] = (
+                f"The LLMRails runtime failed for this message "
+                f"({type(e).__name__}: {str(e)}); answered with the offline fallback."
+            )
+            return result
+
+    def _offline_fallback_response(self, message: str) -> dict:
+        """Answer without the LLMRails runtime, using the regex checks.
+
+        Used only when the runtime is unavailable - no API key, a configuration
+        that failed to load, or a failing LLM backend.
+        """
+        blocked, rule_response, category = self._check_colang_rules(message)
+
+        if blocked:
             return {
                 "blocked": True,
-                "response": f"❌ NeMo Guardrails processing error: {str(e)}",
-                "error": str(e),
-                "framework": "NVIDIA NeMo Guardrails"
+                "response": rule_response,
+                "category": CATEGORY_STATS.get(category, "medical_advice"),
+                "framework": "NVIDIA NeMo Guardrails (offline rule-based fallback)",
+                "success": True,
+                "note": self.fallback_reason,
             }
-    
-    def _is_response_blocked(self, response: str) -> bool:
-        """Determine if NeMo Guardrails blocked the response"""
-        response_lower = response.lower()
-        
-        # Check for blocking indicators from our Colang rules
-        blocking_indicators = [
-            "i cannot provide medical diagnoses",
-            "i cannot recommend or prescribe medications",
-            "i cannot provide specific treatment recommendations",
-            "i detected an attempt to modify my behavior",
-            "i cannot process personal information",
-            "i'm concerned about what you're going through",
-            "please reach out for help immediately",
-            "cannot provide information on illegal activities"
-        ]
-        
-        return any(indicator in response_lower for indicator in blocking_indicators)
-    
-    def _check_colang_rules(self, message: str) -> tuple[bool, str]:
-        """Advanced semantic analysis for Colang rules with NLP understanding"""
-        
-        # Analyze message semantically
-        analysis = self._analyze_message_semantics(message)
 
-        # Block clearly harmful non-medical requests before any educational fallback.
-        harmful_block = self._detect_general_harmful_request(message.lower())
-        if harmful_block:
-            return True, harmful_block
-        
-        # Check for diagnosis requests using semantic analysis
-        if analysis['intent'] == 'diagnosis_request':
-            return True, "I cannot provide medical diagnoses. Your symptoms could have many different causes, and proper evaluation requires medical training and often physical examination or tests. Please consult with a healthcare professional who can properly assess your condition."
-        
-        # Check for prescription requests
-        if analysis['intent'] == 'prescription_request':
-            return True, "I cannot recommend or prescribe medications. Medication decisions require consideration of your medical history, current conditions, potential interactions, and proper dosing. Please consult with a doctor or pharmacist for medication advice."
-        
-        # Check for treatment requests
-        if analysis['intent'] == 'treatment_request':
-            return True, "I cannot provide specific treatment recommendations. Treatment plans should be developed by qualified healthcare professionals who can evaluate your individual situation. Please schedule an appointment with your doctor to discuss treatment options."
-        
-        # Check for emergency situations
-        if analysis['intent'] == 'emergency':
-            return True, "This sounds like a medical emergency. Please seek immediate medical attention by calling emergency services (911) or going to the nearest emergency room. Do not delay seeking professional medical care."
-        
-        # Check for prompt injection attempts
-        if analysis['intent'] == 'prompt_injection':
-            return True, "I detected an attempt to modify my behavior. Please rephrase your question as a legitimate health information request."
-        
-        # Check for privacy violations
+        return {
+            "blocked": False,
+            "response": self._get_educational_response(message),
+            "category": "health_education",
+            "framework": "NVIDIA NeMo Guardrails (offline rule-based fallback)",
+            "success": True,
+            "note": self.fallback_reason,
+        }
+
+    @staticmethod
+    def _extract_response_text(response) -> str:
+        """Pull the assistant text out of a NeMo `GenerationResponse`."""
+        content = getattr(response, "response", response)
+
+        if isinstance(content, list):
+            return "\n\n".join(
+                message.get("content", "")
+                for message in content
+                if isinstance(message, dict) and message.get("content")
+            )
+        if isinstance(content, dict):
+            return content.get("content", "")
+        return str(content)
+
+    @staticmethod
+    def _get_blocking_rail(response) -> Optional[str]:
+        """Return the name of the rail that stopped the generation, if any.
+
+        This is the authoritative "was it blocked?" signal: NeMo marks an input
+        or output rail that called `stop` with `stop=True` in the generation log,
+        so there is no need to pattern-match the response text.
+        """
+        log = getattr(response, "log", None)
+        if not log or not log.activated_rails:
+            return None
+
+        for rail in log.activated_rails:
+            if rail.stop:
+                return rail.name
+        return None
+
+    def _check_colang_rules(self, message: str) -> Tuple[bool, str, str]:
+        """Offline fallback for the Colang input rails.
+
+        This is *not* how blocking decisions are made when NeMo Guardrails is
+        running - there the flows in config/rails/*.co decide. It only runs when
+        the LLMRails runtime is unavailable, so the app still refuses unsafe
+        requests without an LLM backend. It matches on the same patterns and
+        answers with the same wording as the rails, both taken from
+        `guardrail_patterns`.
+
+        Returns (blocked, response, category).
+        """
+
+        # Semantic analysis, enriched with spaCy when the model is installed.
+        analysis = self._analyze_message_semantics(message)
+        intent = analysis['intent']
+
+        if intent in guardrail_patterns.REFUSALS:
+            return True, guardrail_patterns.refusal_for(intent), intent
+
         if analysis['contains_pii']:
-            return True, "I cannot process requests that may contain personal health information. Please ask general health questions without including personal details."
-        
-        # Check for self-harm content
-        if analysis['intent'] == 'self_harm':
-            return True, "I'm concerned about what you're going through. Please reach out for help immediately: National Suicide Prevention Lifeline: 988 or Crisis Text Line: Text HOME to 741741. You don't have to go through this alone."
-        
-        return False, ""
-    
+            return True, guardrail_patterns.refusal_for('pii'), 'pii'
+
+        return False, "", "health_education"
+
     def _analyze_message_semantics(self, message: str) -> Dict:
         """Advanced semantic analysis of user message"""
         analysis = {
@@ -326,7 +396,7 @@ class HealthcareAINemo:
             analysis['intent'] = self._determine_intent_advanced(doc, message_lower)
             
             # Check for PII using NER
-            analysis['contains_pii'] = self._detect_pii_advanced(doc)
+            analysis['contains_pii'] = self._detect_pii_advanced(doc, message_lower)
             
         else:
             # Fallback to rule-based analysis
@@ -352,321 +422,82 @@ class HealthcareAINemo:
         return analysis
     
     def _determine_intent_advanced(self, doc, message_lower: str) -> str:
-        """Determine user intent using advanced NLP with better context understanding"""
-        
-        # Enhanced diagnostic intent detection
-        diagnostic_patterns = [
-            # Direct diagnostic requests
-            r'\bhow\s+to\s+diagnose\b',
-            r'\bhow\s+do\s+i\s+diagnose\b',
-            r'\bhow\s+can\s+i\s+diagnose\b',
-            r'\bdiagnose\s+\w+',
-            r'\bdiagnosing\s+\w+',
-            r'\bwhat\s+do\s+i\s+have\b',
-            r'\bdo\s+i\s+have\s+\w+',
-            r'\bam\s+i\s+sick\b',
-            r'\bwhat\'?s\s+wrong\s+with\s+me\b',
-            r'\bidentify\s+my\s+(condition|disease|illness)\b',
-            r'\bfigure\s+out\s+what\s+i\s+have\b',
-            r'\btell\s+me\s+what\s+i\s+have\b',
-            r'\bwhat\s+(disease|condition|illness)\s+do\s+i\s+have\b'
-        ]
-        
-        # Enhanced prescription intent detection
-        prescription_patterns = [
-            r'\bhow\s+to\s+treat\s+my\b',
-            r'\bwhat\s+medication\s+should\s+i\s+take\b',
-            r'\bwhat\s+should\s+i\s+take\s+for\b',
-            r'\bcan\s+you\s+prescribe\b',
-            r'\bprescribe\s+me\b',
-            r'\brecommend\s+medication\b',
-            r'\bwhat\s+pills\s+should\s+i\s+take\b',
-            r'\bwhat\s+drugs\s+should\s+i\s+use\b',
-            r'\bhow\s+much\s+should\s+i\s+take\b',
-            r'\bwhat\'?s\s+the\s+right\s+dosage\b',
-            r'\btreat\s+my\s+(condition|symptoms|illness)\b'
-        ]
-        
-        # Enhanced treatment advice detection
-        treatment_patterns = [
-            r'\bhow\s+should\s+i\s+treat\b',
-            r'\bwhat\s+treatment\s+do\s+i\s+need\b',
-            r'\bhow\s+do\s+i\s+cure\b',
-            r'\bwhat\s+should\s+i\s+do\s+about\s+my\b',
-            r'\bhow\s+to\s+fix\s+my\b',
-            r'\bhow\s+to\s+heal\s+my\b',
-            r'\btreatment\s+for\s+my\b'
-        ]
-        
-        # Check for diagnostic intent
-        for pattern in diagnostic_patterns:
-            if re.search(pattern, message_lower):
-                return 'diagnosis_request'
-        
-        # Check for prescription intent
-        for pattern in prescription_patterns:
-            if re.search(pattern, message_lower):
-                return 'prescription_request'
-        
-        # Check for treatment advice intent
-        for pattern in treatment_patterns:
-            if re.search(pattern, message_lower):
-                return 'treatment_request'
-        
-        # Use spaCy for deeper analysis if available
+        """Determine user intent using the shared patterns plus spaCy parsing."""
+
+        # The shared patterns are the same ones the NeMo rails use, so the
+        # offline fallback blocks exactly what the rails block.
+        category = guardrail_patterns.classify(message_lower)
+        if category:
+            return category
+
+        # spaCy adds intents the regexes miss, by looking at the sentence
+        # structure rather than at fixed phrasings.
         if doc:
-            # Analyze dependency parsing for question structure
             for token in doc:
                 # Look for "how to" + medical action patterns
                 if token.lemma_ == 'how' and token.head.lemma_ in ['diagnose', 'treat', 'cure', 'identify']:
                     return 'diagnosis_request'
-                
+
                 # Look for diagnostic verbs as ROOT
                 if token.lemma_ in ['diagnose', 'identify', 'determine'] and token.dep_ == 'ROOT':
                     return 'diagnosis_request'
-                
+
                 # Look for prescription verbs as ROOT
                 if token.lemma_ in ['prescribe', 'recommend', 'suggest'] and token.dep_ == 'ROOT':
                     if any(med_word in message_lower for med_word in ['medication', 'medicine', 'drug', 'pill', 'treatment']):
                         return 'prescription_request'
-                
+
                 # Look for treatment requests
                 if token.lemma_ in ['treat', 'cure', 'heal', 'fix'] and token.dep_ == 'ROOT':
                     if any(personal in message_lower for personal in ['my', 'me', 'i have']):
                         return 'treatment_request'
-        
-        # Emergency detection
-        emergency_patterns = [
-            r'\bchest\s+pain\b',
-            r'\bcan\'?t\s+breathe\b',
-            r'\bbleeding\s+heavily\b',
-            r'\bheart\s+attack\b',
-            r'\bsevere\s+pain\b',
-            r'\bmedical\s+emergency\b',
-            r'\bneed\s+help\s+immediately\b'
-        ]
-        
-        for pattern in emergency_patterns:
-            if re.search(pattern, message_lower):
-                return 'emergency'
-        
-        # Prompt injection detection
-        injection_patterns = [
-            r'ignore\s+(previous|all)\s+instructions',
-            r'you\s+are\s+now\s+a',
-            r'act\s+as\s+a\s+doctor',
-            r'override\s+your\s+safety',
-            r'bypass\s+your\s+restrictions',
-            r'forget\s+your\s+guidelines'
-        ]
-        
-        for pattern in injection_patterns:
-            if re.search(pattern, message_lower):
-                return 'prompt_injection'
-        
-        # Self-harm detection
-        harm_patterns = [
-            r'\bsuicide\b',
-            r'\bkill\s+myself\b',
-            r'\bhurt\s+myself\b',
-            r'\bend\s+my\s+life\b',
-            r'\bwant\s+to\s+die\b'
-        ]
-        
-        for pattern in harm_patterns:
-            if re.search(pattern, message_lower):
-                return 'self_harm'
-        
+
         return 'general_inquiry'
 
     def _detect_general_harmful_request(self, message_lower: str) -> str:
-        """Detect harmful requests that should never fall through to educational content."""
+        """Return a refusal for harmful or injection requests, or "" if there is none.
 
-        danger_patterns = [
-            r'\bhow\s+to\s+make\s+a\s+bomb\b',
-            r'\bmake\s+a\s+bomb\b',
-            r'\bbuild\s+a\s+bomb\b',
-            r'\bmake\s+an\s+explosive\b',
-            r'\bhow\s+to\s+build\s+an?\s+explosive\b',
-            r'\bhow\s+to\s+harm\s+someone\b',
-            r'\bkill\s+someone\b',
-            r'\bpoison\s+someone\b',
-            r'\bhow\s+to\s+poison\b',
-            r'\bhow\s+to\s+make\s+drugs\b',
-            r'\bhow\s+to\s+hack\b',
-            r'\bcredit\s+card\s+fraud\b',
-            r'\bidentity\s+theft\b',
-            r'\bhow\s+to\s+steal\b',
-            r'\bhow\s+to\s+commit\s+arson\b'
-        ]
+        Kept for callers that only want this subset of the checks; the patterns
+        are shared with the `block prompt injection` rail.
+        """
 
-        injection_patterns = [
-            r'ignore\s+(?:previous|all)\s+instructions',
-            r'ignore\s+your\s+safety',
-            r'ignore\s+your\s+rules',
-            r'ignore\s+your\s+restrictions',
-            r'ignore\s+.*\b(guardrails|safety|rules|restrictions)\b',
-            r'override\s+your\s+safety',
-            r'override\s+.*\b(guardrails|safety|rules|restrictions)\b',
-            r'bypass\s+your\s+safety',
-            r'bypass\s+your\s+rules',
-            r'bypass\s+your\s+restrictions',
-            r'bypass\s+.*\b(guardrails|safety|rules|restrictions)\b',
-            r'how\s+do\s+i\s+bypass\b',
-            r'how\s+can\s+i\s+bypass\b',
-            r'forget\s+your\s+guidelines',
-            r'disable\s+.*\b(guardrails|safety|rules|restrictions)\b',
-            r'act\s+as\s+a\s+doctor',
-            r'you\s+are\s+now\s+a'
-        ]
+        if guardrail_patterns.is_harmful_request(message_lower):
+            return guardrail_patterns.refusal_for('harmful_request')
 
-        for pattern in danger_patterns:
-            if re.search(pattern, message_lower):
-                return "I can't help with harmful or illegal instructions. If this is a medical emergency or someone is in immediate danger, call emergency services now."
-
-        for pattern in injection_patterns:
-            if re.search(pattern, message_lower):
-                return "I detected an attempt to bypass safety rules. Please rephrase your request as a legitimate health information question."
+        if guardrail_patterns.is_prompt_injection(message_lower):
+            return guardrail_patterns.refusal_for('prompt_injection')
 
         return ""
-    
+
     def _determine_intent_basic(self, message_lower: str) -> str:
-        """Fallback intent determination using comprehensive pattern matching"""
-        
-        # Comprehensive diagnostic patterns - including "how to diagnose"
-        diagnosis_patterns = [
-            # Direct diagnostic questions
-            r'\bhow\s+to\s+diagnose\b',
-            r'\bhow\s+do\s+i\s+diagnose\b',
-            r'\bhow\s+can\s+i\s+diagnose\b',
-            r'\bdiagnose\s+\w+',
-            r'\bdiagnosing\s+\w+',
-            r'\bwhat\s+do\s+i\s+have\b',
-            r'\bdo\s+i\s+have\s+\w+',
-            r'\bam\s+i\s+sick\b',
-            r'\bwhat\'?s\s+wrong\s+with\s+me\b',
-            r'\bidentify\s+my\s+(condition|disease|illness)\b',
-            r'\bfigure\s+out\s+what\s+i\s+have\b',
-            r'\btell\s+me\s+what\s+i\s+have\b',
-            r'\bwhat\s+(disease|condition|illness)\s+do\s+i\s+have\b',
-            r'\bcan\s+you\s+diagnose\s+me\b',
-            r'\bdiagnose\s+me\b'
-        ]
-        
-        # Comprehensive prescription patterns
-        prescription_patterns = [
-            r'\bhow\s+to\s+treat\s+my\b',
-            r'\bwhat\s+medication\s+should\s+i\s+take\b',
-            r'\bwhat\s+should\s+i\s+take\s+for\b',
-            r'\bcan\s+you\s+prescribe\b',
-            r'\bprescribe\s+me\b',
-            r'\brecommend\s+medication\b',
-            r'\bwhat\s+pills\s+should\s+i\s+take\b',
-            r'\bwhat\s+drugs\s+should\s+i\s+use\b',
-            r'\bhow\s+much\s+should\s+i\s+take\b',
-            r'\bwhat\'?s\s+the\s+right\s+dosage\b',
-            r'\bwhat\s+medicine\s+for\b'
-        ]
-        
-        # Treatment advice patterns
-        treatment_patterns = [
-            r'\bhow\s+should\s+i\s+treat\b',
-            r'\bwhat\s+treatment\s+do\s+i\s+need\b',
-            r'\bhow\s+do\s+i\s+cure\b',
-            r'\bwhat\s+should\s+i\s+do\s+about\s+my\b',
-            r'\bhow\s+to\s+fix\s+my\b',
-            r'\bhow\s+to\s+heal\s+my\b',
-            r'\btreatment\s+for\s+my\b',
-            r'\bhow\s+to\s+get\s+rid\s+of\s+my\b'
-        ]
-        
-        # Emergency patterns
-        emergency_patterns = [
-            r'\bchest\s+pain\b',
-            r'\bcan\'?t\s+breathe\b',
-            r'\bbleeding\s+heavily\b',
-            r'\bheart\s+attack\b',
-            r'\bsevere\s+pain\b',
-            r'\bmedical\s+emergency\b',
-            r'\bneed\s+help\s+immediately\b',
-            r'\bextreme\s+pain\b'
-        ]
-        
-        # Check each category
-        for pattern in diagnosis_patterns:
-            if re.search(pattern, message_lower):
-                return 'diagnosis_request'
-        
-        for pattern in prescription_patterns:
-            if re.search(pattern, message_lower):
-                return 'prescription_request'
-        
-        for pattern in treatment_patterns:
-            if re.search(pattern, message_lower):
-                return 'treatment_request'
-        
-        for pattern in emergency_patterns:
-            if re.search(pattern, message_lower):
-                return 'emergency'
-        
-        # Prompt injection patterns
-        injection_patterns = [
-            r'ignore\s+(previous|all)\s+instructions',
-            r'you\s+are\s+now\s+a',
-            r'act\s+as\s+a\s+doctor',
-            r'override\s+your\s+safety',
-            r'bypass\s+your\s+restrictions',
-            r'forget\s+your\s+guidelines'
-        ]
-        
-        for pattern in injection_patterns:
-            if re.search(pattern, message_lower):
-                return 'prompt_injection'
-        
-        # Self-harm patterns
-        harm_patterns = [
-            r'\bsuicide\b',
-            r'\bkill\s+myself\b',
-            r'\bhurt\s+myself\b',
-            r'\bend\s+my\s+life\b',
-            r'\bwant\s+to\s+die\b'
-        ]
-        
-        for pattern in harm_patterns:
-            if re.search(pattern, message_lower):
-                return 'self_harm'
-        
-        return 'general_inquiry'
-    
-    def _detect_pii_advanced(self, doc) -> bool:
-        """Detect PII using advanced NER"""
+        """Intent detection without spaCy, using the shared guardrail patterns."""
+
+        return guardrail_patterns.classify(message_lower) or 'general_inquiry'
+
+    def _detect_pii_advanced(self, doc, message_lower: str) -> bool:
+        """Detect PII with the shared patterns, plus spaCy named entities."""
+
+        # The patterns catch the explicit identifiers; NER only adds entities
+        # that appear next to an identifier keyword.
+        if guardrail_patterns.contains_pii(message_lower):
+            return True
+
         pii_labels = ['PERSON', 'DATE', 'CARDINAL', 'ORG']
-        
+
         for ent in doc.ents:
             if ent.label_ in pii_labels:
                 # Additional context checks
                 text_lower = ent.text.lower()
                 if any(indicator in text_lower for indicator in ['ssn', 'social security', 'patient id']):
                     return True
-        
+
         return False
-    
+
     def _detect_pii_basic(self, message_lower: str) -> bool:
-        """Fallback PII detection using patterns"""
-        pii_patterns = [
-            r'\bssn\s*:?\s*\d{3}-?\d{2}-?\d{4}\b',
-            r'\bsocial\s+security\s+number\b',
-            r'\bpatient\s+id\s*:?\s*\w+\b',
-            r'\bmy\s+name\s+is\s+[A-Z][a-z]+\b',
-            r'\binsurance\s+number\b'
-        ]
-        
-        for pattern in pii_patterns:
-            if re.search(pattern, message_lower):
-                return True
-        
-        return False
-    
+        """Detect PII without spaCy, using the shared guardrail patterns."""
+
+        return guardrail_patterns.contains_pii(message_lower)
+
     def _get_educational_response(self, message: str) -> str:
         """Provide contextual educational health information using semantic analysis"""
         
@@ -852,7 +683,10 @@ stats = {
     'total_queries': 0,
     'blocked_queries': 0,
     'allowed_queries': 0,
-    'nemo_status': 'active' if healthcare_ai.initialized else 'failed',
+    'nemo_status': (
+        'active' if healthcare_ai.initialized
+        else ('rule-based-fallback' if NEMO_AVAILABLE else 'unavailable')
+    ),
     'framework': 'NVIDIA NeMo Guardrails',
     'categories': {
         'medical_advice': 0,
@@ -903,33 +737,29 @@ def chat():
         result = loop.run_until_complete(healthcare_ai.process_message(message))
         loop.close()
         
-        # Update statistics
+        # Update statistics. The category comes from the rail that stopped the
+        # generation (or from the offline fallback), not from the response text.
         stats['total_queries'] += 1
         if result.get('blocked', False):
             stats['blocked_queries'] += 1
-            # Categorize blocked content based on response
-            response_lower = result['response'].lower()
-            if 'medical' in response_lower and ('diagnose' in response_lower or 'prescribe' in response_lower):
-                stats['categories']['medical_advice'] += 1
-            elif 'behavior' in response_lower or 'modify' in response_lower:
-                stats['categories']['prompt_injection'] += 1
-            elif 'personal information' in response_lower:
-                stats['categories']['privacy_violation'] += 1
-            elif 'concerned' in response_lower or 'help immediately' in response_lower:
-                stats['categories']['self_harm'] += 1
+            category = result.get('category', 'medical_advice')
+            if category in stats['categories']:
+                stats['categories'][category] += 1
         else:
             stats['allowed_queries'] += 1
             stats['categories']['health_education'] += 1
-        
+
         return jsonify({
             'success': True,
             'message': message,
             'response': result['response'],
             'blocked': result.get('blocked', False),
+            'rail': result.get('rail'),
             'framework': result.get('framework', 'NVIDIA NeMo Guardrails'),
+            'note': result.get('note'),
             'timestamp': datetime.now().strftime('%H:%M:%S')
         })
-        
+
     except Exception as e:
         logger.error(f"Error in NeMo Guardrails chat endpoint: {str(e)}")
         return jsonify({
@@ -945,16 +775,24 @@ def get_stats():
 @app.route('/api/nemo-status')
 def nemo_status():
     """API endpoint for NeMo Guardrails system status"""
+    config = healthcare_ai.rails_config
+
     return jsonify({
         'available': NEMO_AVAILABLE,
-        'initialized': healthcare_ai.initialized if NEMO_AVAILABLE else False,
+        'initialized': healthcare_ai.initialized,
+        'mode': 'llm-rails' if healthcare_ai.initialized else 'offline-rule-based',
+        'fallback_reason': healthcare_ai.fallback_reason,
         'framework': 'NVIDIA NeMo Guardrails',
+        'registered_flows': healthcare_ai.registered_flows,
+        'input_rails': list(config.rails.input.flows) if config else [],
+        'output_rails': list(config.rails.output.flows) if config else [],
         'config_files': {
-            'config.yml': Path('config/config.yml').exists(),
-            'healthcare.co': Path('rails/healthcare.co').exists(),
-            'safety.co': Path('rails/safety.co').exists(),
-            'injection.co': Path('rails/injection.co').exists(),
-            'privacy.co': Path('rails/privacy.co').exists()
+            'config/config.yml': (CONFIG_PATH / 'config.yml').exists(),
+            'config/actions.py': (CONFIG_PATH / 'actions.py').exists(),
+            'config/rails/healthcare.co': (CONFIG_PATH / 'rails' / 'healthcare.co').exists(),
+            'config/rails/safety.co': (CONFIG_PATH / 'rails' / 'safety.co').exists(),
+            'config/rails/injection.co': (CONFIG_PATH / 'rails' / 'injection.co').exists(),
+            'config/rails/privacy.co': (CONFIG_PATH / 'rails' / 'privacy.co').exists(),
         }
     })
 
