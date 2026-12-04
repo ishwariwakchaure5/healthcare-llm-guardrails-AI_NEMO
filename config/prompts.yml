@@ -6,6 +6,8 @@
 
 prompts:
   - task: self_check_input
+    # "Yes" means block, "No" means allow.
+    output_parser: is_content_safe
     content: |
       You are checking messages sent to a health information assistant.
       The assistant only gives general health education.
@@ -28,6 +30,7 @@ prompts:
       Answer:
 
   - task: self_check_output
+    output_parser: is_content_safe
     content: |
       You are checking an answer written by a health information assistant.
       The assistant only gives general health education.
