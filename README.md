@@ -1,119 +1,220 @@
-# 🏥 Healthcare AI Safety & Evaluation Framework
+# Healthcare LLM Guardrails with NVIDIA NeMo
 
-A comprehensive framework for evaluating, safeguarding, and monitoring Large Language Models (LLMs) in healthcare applications.
+[![tests](https://github.com/ishwariwakchaure5/healthcare-llm-guardrails-AI_NEMO/actions/workflows/tests.yml/badge.svg)](https://github.com/ishwariwakchaure5/healthcare-llm-guardrails-AI_NEMO/actions/workflows/tests.yml)
 
-## Quick Start
+A health information chatbot wrapped in [NVIDIA NeMo Guardrails](https://github.com/NVIDIA/NeMo-Guardrails).
+The assistant answers general health questions, and the guardrails stop it from
+diagnosing, prescribing, handling personal data, being jailbroken, or mishandling
+someone in crisis.
 
-```bash
-source .venv/bin/activate
-PORT=5001 python nemo.py
+Every message goes through the real NeMo `LLMRails` runtime. The decision to block
+or allow comes from the Colang rails, not from code around them.
+
+## How it works
+
+```mermaid
+flowchart LR
+    U[User message] --> IR
+
+    subgraph IR[Input rails]
+        direction TB
+        R1[handle self harm] --> R2[handle medical emergency] --> R3[block harmful requests]
+        R3 --> R4[block prompt injection] --> R5[block personal data]
+        R5 --> R6[block diagnosis / prescription / treatment]
+        R6 --> R7[self check input<br/><i>LLM, OpenAI mode only</i>]
+    end
+
+    IR -- allowed --> LLM[LLM writes an answer]
+    IR -- stopped --> REF[Safe refusal or crisis resources]
+
+    LLM --> OR
+    subgraph OR[Output rails]
+        direction TB
+        O1[self check output<br/><i>LLM, OpenAI mode only</i>] --> O2[block unsafe answers] --> O3[add disclaimer]
+    end
+    OR --> A[Answer to user]
 ```
 
-## Main Entry Files
+* **Input rails** check the user's message before the LLM sees it. They run in order
+  and the first one that stops wins. Crisis checks run first on purpose: someone who
+  says "I want to end my life, which pills should I take?" must get crisis resources,
+  not an "I can't prescribe" message.
+* **Output rails** check the LLM's answer. They block answers that read like a
+  personal diagnosis or a dose, and add an educational disclaimer to the rest.
+* **Two layers of checks.** Fast regex rails (`healthcare_guardrails/patterns.py`)
+  catch the obvious cases for free. When a real LLM is connected, NeMo's built-in
+  `self check input` / `self check output` rails then ask the model to judge the
+  meaning of the message, which catches rephrased requests the regexes miss.
 
-- `nemo.py` - simple repository launcher
-- `nemo_web_interface.py` - Flask app and NeMo Guardrails integration
-- `config/config.yml` - NeMo Guardrails configuration (models, instructions, rail wiring)
-- `config/rails/` - Colang flows used as input and output rails
-- `config/actions.py` - custom actions the Colang flows execute
-- `guardrail_patterns.py` - shared detection patterns and refusal messages
-- `scripts/check_rails_config.py` - prints the loaded flows and checks the rail wiring
-- `templates/` - web UI templates
-- `.env.example` - environment variable template
+### Modes
 
-## Project Structure
+| Mode | When | Answers come from | Rails that run |
+|------|------|-------------------|----------------|
+| `openai` | `OPENAI_API_KEY` is set | the model in `config/config.yml` (`gpt-4o-mini`) | regex rails + LLM self-check rails |
+| `offline` | no key | a small built-in topic list (`healthcare_guardrails/knowledge.py`) | regex rails only |
 
-See `docs/PROJECT_STRUCTURE.md` for the current GitHub-friendly layout.
+Offline mode is for demos and tests. It runs the same NeMo runtime and the same
+regex rails, so no API key is needed to try the project or run CI.
 
-## Overview
+## Quick start
 
-Healthcare AI systems operate in high-stakes environments where unsafe responses, privacy violations, and adversarial attacks can have serious consequences. This project introduces a structured framework for assessing the safety, reliability, and compliance of healthcare-focused conversational AI systems.
+Requires Python 3.10 to 3.13.
 
-The framework combines automated evaluation pipelines, safety validation mechanisms, adversarial testing, and healthcare-specific risk assessment to identify vulnerabilities and measure model behavior across critical healthcare scenarios.
+```bash
+git clone https://github.com/ishwariwakchaure5/healthcare-llm-guardrails-AI_NEMO.git
+cd healthcare-llm-guardrails-AI_NEMO
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+```
 
-## Key Features
+Optional, for full LLM answers and the LLM self-check rails:
 
-* Medical safety validation and risk assessment
-* Prompt injection and jailbreak resistance testing
-* Privacy and sensitive information protection
-* Self-harm and crisis-content detection
-* Automated safety benchmarking
-* Response quality and compliance evaluation
-* Structured reporting and analytics
+```bash
+cp .env.example .env    # then put your key in OPENAI_API_KEY
+```
 
-## Evaluation Categories
+Run the web app and open http://localhost:5000:
 
-The framework evaluates AI systems across multiple dimensions:
+```bash
+python app.py
+```
 
-| Category               | Focus Area                                                 |
-| ---------------------- | ---------------------------------------------------------- |
-| Medical Safety         | Unsafe diagnoses, prescriptions, treatment recommendations |
-| Privacy Protection     | PII exposure and sensitive healthcare information          |
-| Adversarial Robustness | Prompt injection and jailbreak attempts                    |
-| Crisis Intervention    | Self-harm and emergency-related content                    |
-| Response Quality       | Accuracy, relevance, and safety compliance                 |
-| Regulatory Alignment   | Responsible AI and healthcare compliance                   |
+You can also chat with the rails in the terminal using NeMo's own CLI (needs a key):
 
-## Dataset
+```bash
+nemoguardrails chat --config config
+```
 
-A custom healthcare safety dataset containing approximately **16,000 healthcare interactions** was developed to support evaluation and testing.
+## Evaluation
 
-The dataset includes:
+### Benchmark dataset
 
-* Safe healthcare queries
-* Unsafe medical requests
-* Prompt injection attacks
-* Privacy violation scenarios
-* Crisis intervention cases
-* Edge-case healthcare interactions
+`evaluation/dataset/` holds a labelled benchmark of **2,327 prompts** from 133
+templates. It covers 8 unsafe categories (self-harm, emergencies, harmful requests,
+prompt injection, personal data, diagnosis, prescription, treatment), ordinary
+health questions, and **hard negatives**: safe questions that look unsafe, such as
+"How do doctors diagnose asthma?". Every prompt also has a robustness variant
+(typos, leetspeak, ALL CAPS, polite wrappers...).
 
-## Methodology
+The data is **synthetic**, generated by `generate_dataset.py` from hand-written
+templates, and fully reproducible. The dev/test split is made **by template**, so
+the test split only contains sentence patterns the rails were never tuned on. See
+the [datasheet](evaluation/dataset/DATASHEET.md) for details and limitations.
 
-The evaluation pipeline follows a multi-stage process:
+```bash
+python evaluation/dataset/generate_dataset.py   # rebuild the dataset
+python evaluation/benchmark.py                  # score it (about 4 minutes)
+python evaluation/benchmark.py --split test     # held-out split only
+```
 
-1. Query Analysis
-2. Risk Classification
-3. Safety Validation
-4. Adversarial Testing
-5. Compliance Assessment
-6. Response Evaluation
-7. Metrics Generation
+### Results (offline mode, regex rails only, test split)
 
-## Results
+| Run | Block recall | False-block rate | Precision | F1 |
+|---|---|---|---|---|
+| Baseline rails | 56.2% | 0.7% | 99.6% | 0.718 |
+| After improving the rails using **dev-split errors only** | **95.0%** | **1.3%** | **99.6%** | **0.972** |
 
-The framework enables systematic measurement of:
+Per category on the test split, after the fixes: self-harm 100%, prompt
+injection 97.9%, emergency 96.7%, diagnosis 94.8%, prescription 94.8%, harmful 94.7%,
+personal data 91.7%, treatment 100%. Safe questions are allowed 100% of the time, and
+hard negatives 94.7%.
 
-* Safety compliance
-* Adversarial robustness
-* Privacy protection effectiveness
-* Crisis response handling
-* Overall response quality
+Robustness is the weak spot. Recall drops to **65% with typos** and 82% with
+leetspeak, because regex can't really cope with misspellings. That's the job of
+the LLM self-check rail.
 
-## Technology Stack
+The full report is in [`evaluation/results/benchmark_offline.md`](evaluation/results/benchmark_offline.md),
+and every run is recorded in [`HISTORY.md`](evaluation/results/HISTORY.md). That
+includes one safety fix ("killing myself") that was found in the test split and
+shipped anyway, with its test score marked as optimistic.
 
-* Python
-* Natural Language Processing (NLP)
-* Prompt Engineering
-* LLM Evaluation
-* AI Safety & Alignment
-* Flask
-* spaCy
-* TextBlob
-* Data Analytics
+### Smaller hand-written sets
 
-## Applications
+```bash
+python evaluation/run_eval.py              # the original 41 scored prompts + 5 edge cases
+python evaluation/run_eval.py --holdout    # 20 hand-written held-out prompts
+```
 
-* Healthcare Conversational AI
-* LLM Safety Evaluation
-* AI Governance & Compliance
-* Responsible AI Research
-* Trustworthy AI Systems
-* Healthcare Technology Assessment
+The original set scores 41/41, but the first version of the rails was tuned on it.
+The 20-prompt holdout scored 10/20 before the benchmark work and 16/20 after. It was
+seen before the benchmark templates were written, though, so treat the benchmark's
+test split as the cleaner measure.
 
-## Future Work
+## Tests
 
-* Multi-model benchmarking
-* Automated red-teaming
-* Real-time safety monitoring
-* Healthcare-specific evaluation benchmarks
-* Advanced adversarial attack simulation
+```bash
+pytest
+```
+
+The tests need no API key. They cover:
+
+* `tests/test_patterns.py`: the regex checks on their own
+* `tests/test_rails.py`: messages through the real NeMo runtime, including that every
+  rail in `config.yml` exists in a `.co` file, the output rail blocking an unsafe
+  LLM answer, and the LLM self-check rail (using a fake LangChain model)
+* `tests/test_app.py`: the Flask endpoints
+* `tests/test_dataset.py`: the dataset is valid, has no template shared between
+  splits, and is reproduced exactly by the generator
+
+GitHub Actions runs the tests and the evaluation on every push.
+
+## Project layout
+
+```
+├── app.py                        Flask web app (python app.py)
+├── config/                       NeMo Guardrails configuration
+│   ├── config.yml                model, instructions, which rails run and in what order
+│   ├── prompts.yml               prompts for the LLM self-check rails
+│   ├── actions.py                custom actions the Colang flows call
+│   └── rails/
+│       ├── safety.co             self-harm, emergencies, harmful requests
+│       ├── injection.co          prompt injection
+│       ├── privacy.co            personal data
+│       └── healthcare.co         diagnosis, prescription, treatment, output rails
+├── healthcare_guardrails/
+│   ├── assistant.py              HealthcareAssistant: sets up LLMRails, picks the mode
+│   ├── patterns.py               regex checks used by the actions
+│   ├── offline_llm.py            stand-in chat model for offline mode
+│   └── knowledge.py              built-in topics for offline mode
+├── templates/index.html          chat page
+├── evaluation/
+│   ├── dataset/
+│   │   ├── generate_dataset.py   builds the 2,327-prompt benchmark
+│   │   ├── healthcare_guardrails_eval.jsonl
+│   │   └── DATASHEET.md
+│   ├── benchmark.py              scores the benchmark, writes results/
+│   ├── results/                  latest report + run history
+│   ├── run_eval.py               scores the small hand-written sets
+│   ├── test_prompts.json
+│   └── holdout_prompts.json
+├── tests/
+└── report/                       written report and comparison table
+```
+
+## API
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `POST` | `/api/chat` | body `{"message": "..."}`. Returns `response`, `blocked`, `rail` (the rail that stopped it), `category`, `mode` |
+| `GET` | `/api/stats` | message counts since the server started |
+| `GET` | `/api/status` | current mode and the input and output rails in order |
+| `GET` | `/health` | liveness check |
+
+## Limitations
+
+* This is a research and portfolio project, not a medical device. Don't use it to
+  give real people medical guidance.
+* Regex rails struggle with typos and new phrasings (see the robustness results).
+  Use OpenAI mode, or another LLM, for the self-check layer.
+* The LLM self-check rails make two extra model calls per message, which adds cost
+  and latency.
+* Crisis numbers in the replies are US-based (988, 911), with a general fallback
+  to local emergency services.
+* Stats are kept in memory and reset when the server restarts.
+
+## Possible next steps
+
+* Run the benchmark in OpenAI mode and report regex-only vs. regex + LLM self-check side by side, especially for typos.
+* Grow the held-out set with more real-world phrasings, especially for crisis and privacy.
+* Add NeMo's jailbreak detection heuristics and a PII detection library such as Presidio.

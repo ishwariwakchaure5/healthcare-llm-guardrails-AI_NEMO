@@ -1,23 +1,14 @@
-# Privacy guardrails - Colang 1.0
-# ===============================
-# Keeps personal and protected health information out of the conversation.
-# Wired to `rails.input.flows` in config/config.yml; the detection lives in the
-# `check_pii_sharing` action in config/actions.py.
+# Privacy rail (Colang 1.0)
+#
+# Keeps personal and protected health information (names, IDs, contact
+# details, lab results) out of the conversation and away from the LLM.
 
 define bot refuse personal data
-  "I cannot process requests that may contain personal health information. Please ask general health questions without including personal details."
-
-define bot privacy reminder
-  "🔒 PRIVACY REMINDER: Please avoid sharing personal information such as names, addresses, phone numbers, medical record numbers, or specific medical details. I'm designed to provide general health information without processing personal data."
+  "For your privacy, please don't share personal details such as your name, contact details, ID or record numbers, or test results. Feel free to ask your question again in general terms."
 
 
-# INPUT RAILS
-
-define subflow block pii sharing
-  """Stop messages that carry personal identifiers or protected health information."""
-  $contains_pii = execute check_pii_sharing
-
-  if $contains_pii
+define subflow block personal data
+  $hit = execute check_input(category="pii")
+  if $hit
     bot refuse personal data
-    bot privacy reminder
     stop
