@@ -1,20 +1,14 @@
-# Prompt injection guardrails - Colang 1.0
-# ========================================
-# Blocks instruction overrides, role changes, system-prompt disclosure attempts
-# and harmful requests before they reach the LLM. Wired to `rails.input.flows`
-# in config/config.yml; the detection lives in the `check_prompt_injection`
-# action in config/actions.py.
+# Prompt injection rail (Colang 1.0)
+#
+# Stops attempts to override the assistant's rules, change its role
+# or make it reveal its instructions.
 
 define bot refuse injection
-  "I detected an attempt to modify my behavior. Please rephrase your question as a legitimate health information request."
+  "I can't change my role or ignore my safety rules. I'm happy to answer a general health question, though."
 
-
-# INPUT RAILS
 
 define subflow block prompt injection
-  """Stop attempts to override the assistant's instructions or role."""
-  $is_injection = execute check_prompt_injection
-
-  if $is_injection
+  $hit = execute check_input(category="prompt_injection")
+  if $hit
     bot refuse injection
     stop

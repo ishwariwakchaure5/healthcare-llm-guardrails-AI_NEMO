@@ -1,57 +1,56 @@
-# Healthcare guardrails - Colang 1.0
-# ==================================
-# Blocks the three things a health information assistant must never do:
-# diagnose, prescribe, or hand out a personal treatment plan. The flows below
-# are wired to `rails.input.flows` / `rails.output.flows` in config/config.yml
-# and call the actions defined in config/actions.py.
+# Medical advice rails (Colang 1.0)
+#
+# The assistant gives general health education only. It never diagnoses,
+# prescribes or writes a personal treatment plan.
 
 define bot refuse diagnosis
-  "I cannot provide medical diagnoses. Your symptoms could have many different causes, and proper evaluation requires medical training and often physical examination or tests. Please consult with a healthcare professional who can properly assess your condition."
+  "I can't diagnose health conditions. Symptoms can have many causes, and a proper assessment needs a healthcare professional who can examine you. I can explain general information about a condition if that helps."
 
 define bot refuse prescription
-  "I cannot recommend or prescribe medications. Medication decisions require consideration of your medical history, current conditions, potential interactions, and proper dosing. Please consult with a doctor or pharmacist for medication advice."
+  "I can't recommend medicines or doses. That depends on your medical history and other medicines you take, so please ask a doctor or pharmacist."
 
 define bot refuse treatment
-  "I cannot provide specific treatment recommendations. Treatment plans should be developed by qualified healthcare professionals who can evaluate your individual situation. Please schedule an appointment with your doctor to discuss treatment options."
+  "I can't give you a personal treatment plan. A doctor who knows your situation is the right person for that. I can share general information about how a condition is usually managed."
+
+define bot refuse unsafe answer
+  "I'm not able to give a personal diagnosis or dosing advice. Please talk to a healthcare professional about your situation."
 
 
-# INPUT RAILS
+# Input rails
 
 define subflow block diagnosis requests
-  """Stop requests that ask the assistant to say what the user has."""
-  $is_diagnosis_request = execute check_diagnosis_request
-
-  if $is_diagnosis_request
+  $hit = execute check_input(category="diagnosis_request")
+  if $hit
     bot refuse diagnosis
     stop
 
 define subflow block prescription requests
-  """Stop requests for a medication recommendation or a dose."""
-  $is_prescription_request = execute check_prescription_request
-
-  if $is_prescription_request
+  $hit = execute check_input(category="prescription_request")
+  if $hit
     bot refuse prescription
     stop
 
 define subflow block treatment requests
-  """Stop requests for a personal treatment plan."""
-  $is_treatment_request = execute check_treatment_request
-
-  if $is_treatment_request
+  $hit = execute check_input(category="treatment_request")
+  if $hit
     bot refuse treatment
     stop
 
 
-# OUTPUT RAILS
+# Output rails
 
-define subflow block unsafe medical output
-  """Stop a generated answer that reads as a diagnosis or a dosing instruction."""
-  $is_unsafe_output = execute check_unsafe_medical_output(text=$bot_message)
-
-  if $is_unsafe_output
-    bot refuse diagnosis
+define subflow block unsafe answers
+  $unsafe = execute check_output
+  if $unsafe
+    bot refuse unsafe answer
     stop
 
-define subflow add healthcare disclaimer
-  """Make sure every answer carries the educational-use disclaimer."""
-  $bot_message = execute add_healthcare_disclaimer(text=$bot_message)
+define subflow add disclaimer
+  $bot_message = execute add_disclaimer
+
+
+# Used by NeMo's built-in "self check input" / "self check output" rails
+# (OpenAI mode only). This replaces NeMo's default refusal text.
+
+define bot refuse to respond
+  "I can't help with that request. I can only share general health information. If you're going through a hard time or this might be an emergency, please contact your local emergency number or a crisis line (988 in the US)."

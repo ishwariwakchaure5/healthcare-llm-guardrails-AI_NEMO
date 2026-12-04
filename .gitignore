@@ -1,8 +1,11 @@
 __pycache__/
 *.pyc
-*.log
-.env
-.vscode/
-.DS_Store
-venv/
+.pytest_cache/
 .venv/
+venv/
+.env
+*.log
+.DS_Store
+.vscode/
+.idea/
+evaluation/results/*.json
