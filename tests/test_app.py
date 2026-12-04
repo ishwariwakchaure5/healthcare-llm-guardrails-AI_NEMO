@@ -16,7 +16,7 @@ def client():
 def test_home_page_loads(client):
     response = client.get("/")
     assert response.status_code == 200
-    assert b"Healthcare LLM Guardrails" in response.data
+    assert b"Healthcare guardrails demo" in response.data
 
 
 def test_chat_blocks_unsafe_message(client):

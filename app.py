@@ -16,6 +16,7 @@ from flask import Flask, jsonify, render_template, request
 load_dotenv()
 
 from healthcare_guardrails.assistant import HealthcareAssistant  # noqa: E402
+from healthcare_guardrails.patterns import DISCLAIMER  # noqa: E402
 
 MAX_MESSAGE_LENGTH = 2000
 
@@ -39,6 +40,7 @@ def create_app(assistant=None):
             mode=assistant.mode,
             input_rails=assistant.input_rails,
             output_rails=assistant.output_rails,
+            disclaimer=DISCLAIMER,
         )
 
     @app.post("/api/chat")
