@@ -20,8 +20,10 @@ from healthcare_guardrails.patterns import DISCLAIMER  # noqa: E402
 
 MAX_MESSAGE_LENGTH = 2000
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+# NeMo lists every built-in action at startup. Only show its warnings and errors.
+logging.getLogger("nemoguardrails").setLevel(logging.WARNING)
+logger = logging.getLogger("app")
 
 
 def create_app(assistant=None):
